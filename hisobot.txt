@@ -1,0 +1,808 @@
+QA + PERFORMANCE AUDIT REPORT
+Project: d:\3D
+Date: 2026-03-05
+Auditor: Senior QA + Performance Review
+
+============================================================
+1) EXECUTIVE SUMMARY
+============================================================
+
+Scope reviewed:
+- Full frontend runtime flow (camera -> tracking -> gestures -> sphere/particles -> postprocessing -> UI).
+- TypeScript architecture, lifecycle management, perf behavior, memory behavior, deploy/runtime reliability.
+- README claims versus actual implementation.
+
+Severity totals:
+- P0: 2
+- P1: 10
+- P2: 12
+- P3: 6
+- Total findings: 30
+
+Top risks:
+1) Palm-to-world mapping is incorrect on non-matching aspect ratios because video uses object-fit: cover without compensation.
+2) MediaPipe assets are fetched from unpinned external CDN; offline/corporate/proxy environments can fully break tracking.
+3) Hand identity is unstable (`handedness-index`), undermining gesture hysteresis and state stability.
+4) Lifecycle cleanup is missing (RAF/event/dispose), causing leaks and duplicate loops in HMR/SPA scenarios.
+5) CPU particle simulation is heavy and does not meet the stated 20k "without freezing" expectation on many devices.
+
+============================================================
+2) RUNTIME FLOW (AS-IMPLEMENTED)
+============================================================
+
+2.1 Camera start/stop flow
+- `App` constructor auto-calls `startCamera()` in `src/app/App.ts` (lines ~113-115).
+- `CameraManager.start()` requests `getUserMedia`, binds stream to `<video>`, calls `play()`.
+- `stopCamera()` calls `handTracker.stop()` then `cameraManager.stop()`.
+
+2.2 Tracking loop frequency vs render loop
+- Render loop runs continuously via `requestAnimationFrame` in `App.animate()` (line ~166 re-schedules itself).
+- Tracking loop uses a second `requestAnimationFrame` in `HandTracker.loop()` with interval gating (`detectionFps`).
+- Tracking and rendering run concurrently on main thread.
+
+2.3 Gesture recognition pipeline
+- MediaPipe normalized landmarks -> OneEuro filtered landmarks (`LandmarkSmoother`).
+- Per-hand metrics -> EMA smoothing -> hysteresis-like thresholds -> stable gesture with min-hold duration.
+- Two-hand active uses score threshold + hold timing.
+
+2.4 Particle update pipeline
+- CPU updates all particles each frame (`for` loop over N in `ParticleSystem.update`).
+- Writes `position`, `velocity`, `energy` typed arrays each frame.
+- Full attribute uploads each frame (`needsUpdate = true` for all).
+
+2.5 Postprocessing pipeline
+- EffectComposer + RenderPass + UnrealBloomPass.
+- Global full-screen bloom applied every frame.
+
+============================================================
+3) DETAILED FINDINGS
+============================================================
+
+------------------------------------------------------------
+ISS-001
+Severity: P0
+Category: Tracking / Graphics
+Where: `src/styles/style.css` (`.camera-video` object-fit cover, lines ~58-63), `src/utils/mapping.ts` (`mapPalmToWorld`, lines ~9-33), `src/tracking/handTracker.ts` (`drawDebug`, lines ~182-227)
+What:
+- Landmark mapping assumes full video frame maps 1:1 to viewport.
+- Video uses `object-fit: cover`, so frame is cropped when aspect ratio differs.
+- Sphere center and debug points become spatially offset from visible palm.
+Why it matters:
+- Core interaction can be wrong on mobile portrait/tablet/ultrawide screens.
+- Users see sphere lagging/offset from hand, making feature appear broken.
+How to reproduce:
+1) Open app on phone in portrait or desktop non-16:9 window.
+2) Enable debug (`D`) and place hand near frame edges.
+3) Observe landmark and sphere not matching palm position.
+Fix:
+- Quick patch:
+  - Switch to `object-fit: contain` (visual compromise but mapping consistency).
+- Proper fix:
+  - Compute cover-scale and crop offsets from `videoWidth/videoHeight` vs viewport.
+  - Apply same transform in both debug draw and `mapPalmToWorld`.
+  - Centralize this transform in one shared utility.
+
+------------------------------------------------------------
+ISS-002
+Severity: P0
+Category: Tracking / Build / Deployment
+Where: `src/tracking/handTracker.ts` constructor (`locateFile`, lines ~45-47)
+What:
+- MediaPipe WASM/assets are fetched from `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}` with no version pin and no fallback.
+Why it matters:
+- Tracking can fully fail in offline, air-gapped, blocked-CDN, or strict-corporate environments.
+- CDN "latest" drift can mismatch the npm package version used by app bundle.
+How to reproduce:
+1) Disconnect internet after app load.
+2) Start camera.
+3) Model initialization fails; hand tracking unavailable.
+Fix:
+- Quick patch:
+  - Pin exact CDN package version in URL.
+- Proper fix:
+  - Self-host MediaPipe assets in project static path and resolve with local URLs.
+  - Add fallback and explicit error messaging for model asset fetch failures.
+
+------------------------------------------------------------
+ISS-003
+Severity: P1
+Category: Tracking / Gesture Stability
+Where: `src/tracking/handTracker.ts` (`id: \`${handedness}-${index}\``, lines ~134-146), `src/tracking/gestureRecognizer.ts` (`memoryByHand`, lines ~29-106)
+What:
+- Hand IDs are based on transient detection order index.
+- Detection order can swap frame-to-frame; smoothing memory binds to wrong hand.
+Why it matters:
+- Gesture states flicker, hysteresis resets unexpectedly, two-hand behavior becomes unstable.
+How to reproduce:
+1) Show both hands and cross them.
+2) Watch status gestures and sphere behavior.
+3) Observe sudden gesture flips and unstable state transitions.
+Fix:
+- Quick patch:
+  - Deterministically sort by handedness and palm x before assigning IDs.
+- Proper fix:
+  - Implement persistent track IDs via nearest-neighbor matching to previous frame palms/landmarks with timeout.
+
+------------------------------------------------------------
+ISS-004
+Severity: P1
+Category: Lifecycle / Memory
+Where: `src/app/App.ts` (global listeners + perpetual RAF, lines ~118-167, ~131-132), dispose methods in `HandTracker/SceneManager/ParticleSystem/EnergySphere` not used
+What:
+- No `App.dispose()` exists.
+- Event listeners and RAF loops are never removed.
+- MediaPipe `close()` is not called in normal app lifecycle.
+Why it matters:
+- Leaks and duplicate loops in HMR/dev sessions or when app is mounted/unmounted in SPA shells.
+How to reproduce:
+1) Run `npm run dev`.
+2) Trigger multiple HMR reloads by editing code.
+3) Observe increasing CPU usage / duplicate behavior.
+Fix:
+- Quick patch:
+  - Add unload cleanup for listeners and tracker close.
+- Proper fix:
+  - Implement `App.dispose()` and wire it to HMR dispose and framework unmount hooks.
+  - Ensure all manager `dispose()` methods are invoked.
+
+------------------------------------------------------------
+ISS-005
+Severity: P1
+Category: UX / Security / Camera
+Where: `src/app/App.ts` constructor auto-start (`void this.startCamera()`, line ~113)
+What:
+- Camera is requested automatically on page load without explicit user intent.
+Why it matters:
+- Poor privacy UX and higher permission-deny rate.
+- iOS/Safari behavior is less reliable when not initiated by user gesture.
+How to reproduce:
+1) Open app first time.
+2) Camera permission prompt appears immediately.
+Fix:
+- Quick patch:
+  - Remove auto-start call; require explicit Start button click.
+- Proper fix:
+  - Add pre-consent screen explaining local processing and no upload.
+
+------------------------------------------------------------
+ISS-006
+Severity: P1
+Category: Performance / Lifecycle
+Where: `src/app/App.ts` `animate` loop (lines ~135-167), `stopCamera` (lines ~271-276)
+What:
+- Render loop runs forever even when camera is stopped or failed.
+Why it matters:
+- Unnecessary CPU/GPU usage and battery drain.
+How to reproduce:
+1) Start app then click Stop Camera.
+2) Monitor CPU/GPU in browser task manager; render loop still active.
+Fix:
+- Quick patch:
+  - Gate `requestAnimationFrame` on active app state.
+- Proper fix:
+  - Add explicit app state machine (idle/running/paused/error), pause rendering when inactive.
+
+------------------------------------------------------------
+ISS-007
+Severity: P1
+Category: Graphics / Performance
+Where: `src/graphics/particleSystem.ts` (`update` loop lines ~188-205 and per-particle trig math in update methods)
+What:
+- Heavy CPU simulation for every particle every frame.
+- Full attribute uploads every frame.
+Why it matters:
+- At 20k particles, this can become unstable on mid/low devices (especially mobile).
+How to reproduce:
+1) Set particle count to 20000 in `App.ts`.
+2) Run on mobile or integrated GPU laptop.
+3) Observe frame drops and thermal throttling.
+Fix:
+- Quick patch:
+  - Reduce trig calls and update frequency; lower default particle count.
+- Proper fix:
+  - Move simulation to GPU (GPGPU texture ping-pong or transform feedback).
+  - Keep CPU only for control signals (sphere center/radius/state).
+
+------------------------------------------------------------
+ISS-008
+Severity: P1
+Category: State Machine / Gesture
+Where: `src/app/App.ts` (`fistActive` logic lines ~142-155), `src/graphics/energySphere.ts` (`updateMode`, lines ~73-95)
+What:
+- Release is triggered whenever fist is not detected (UNKNOWN/PINCH/temporary tracking noise), not specifically OPEN.
+Why it matters:
+- Sphere can dissolve during valid transitions/noisy frames, hurting control quality.
+How to reproduce:
+1) Hold fist and briefly pinch/occlude thumb/index.
+2) Sphere may enter releasing unexpectedly.
+Fix:
+- Quick patch:
+  - Require explicit OPEN (or OPEN+UNKNOWN timeout) before release.
+- Proper fix:
+  - Use a robust finite-state machine with confidence/hold timers for enter and exit paths.
+
+------------------------------------------------------------
+ISS-009
+Severity: P1
+Category: Tracking / Lifecycle Race
+Where: `src/tracking/handTracker.ts` (`send` async flow lines ~110-120 and `handleResults` lines ~126-163)
+What:
+- In-flight `hands.send()` can resolve after `stop()`, and `handleResults` still mutates `latestFrame`.
+Why it matters:
+- Ghost hand states can appear after stop; state can desync.
+How to reproduce:
+1) Start camera.
+2) Click Stop while hand is visible and model is mid-inference.
+3) Observe status momentarily showing stale hands after stop.
+Fix:
+- Quick patch:
+  - Guard `handleResults` with `if (!this.running) return;`.
+- Proper fix:
+  - Add generation token/cancellation guard for each start/stop cycle.
+
+------------------------------------------------------------
+ISS-010
+Severity: P1
+Category: Mobile / Safari / Lifecycle
+Where: `src/app/App.ts` (only resize + keydown listeners, no visibility/page lifecycle)
+What:
+- No `visibilitychange`, `pagehide`, `pageshow`, or orientation-specific lifecycle handling.
+Why it matters:
+- Camera/tracker state can behave poorly after tab backgrounding/resume, especially on mobile Safari.
+How to reproduce:
+1) Start camera.
+2) Background browser and return.
+3) Observe occasional stale state or delayed tracker recovery.
+Fix:
+- Quick patch:
+  - Pause tracking and render on hidden, resume on visible.
+- Proper fix:
+  - Implement full lifecycle manager with deterministic pause/resume/reinit logic.
+
+------------------------------------------------------------
+ISS-011
+Severity: P1
+Category: Build / Performance
+Where: Build output (`npm run build`): main chunk ~580.77 kB minified
+What:
+- Bundle size exceeds warning threshold with no code splitting.
+Why it matters:
+- Slower first load and worse mobile startup latency.
+How to reproduce:
+1) Run `npm run build`.
+2) Observe Vite chunk-size warning.
+Fix:
+- Quick patch:
+  - Dynamic import heavy modules (MediaPipe, postprocessing) after camera start.
+- Proper fix:
+  - Manual chunks and lazy-loading strategy for tracking vs rendering modules.
+
+------------------------------------------------------------
+ISS-012
+Severity: P1
+Category: Security / Supply Chain
+Where: `src/tracking/handTracker.ts` `locateFile` + `src/styles/style.css` Google Fonts import
+What:
+- Third-party runtime dependencies are pulled from external services without integrity controls.
+Why it matters:
+- Supply-chain and privacy risk; strict CSP deployments may fail.
+How to reproduce:
+1) Deploy under strict CSP that blocks external script/font.
+2) Tracking and/or font loading fails.
+Fix:
+- Quick patch:
+  - Self-host fonts and mediapipe assets.
+- Proper fix:
+  - Add CSP policy documentation and integrity controls; avoid runtime external dependency.
+
+------------------------------------------------------------
+ISS-013
+Severity: P2
+Category: UX / Error Handling
+Where: `src/app/App.ts` catch block in `startCamera` (lines ~262-265), `src/camera/cameraManager.ts` error mapper
+What:
+- Non-camera errors (e.g., model asset/network initialization) are reported as camera errors.
+Why it matters:
+- Misdiagnosis slows debugging and frustrates users.
+How to reproduce:
+1) Block jsdelivr domain.
+2) Start app; error banner suggests camera issue.
+Fix:
+- Quick patch:
+  - Split camera start and tracker init error handling/messages.
+- Proper fix:
+  - Introduce typed error classes and user-facing remediation per source.
+
+------------------------------------------------------------
+ISS-014
+Severity: P2
+Category: Tracking / Gesture
+Where: `src/tracking/gestureRecognizer.ts` thresholds and score logic (lines ~156-216)
+What:
+- Thresholds are hardcoded and not configurable at runtime.
+- No per-device calibration profile.
+Why it matters:
+- Hand size, camera FOV, and distance variation can cause false positives/negatives.
+How to reproduce:
+1) Test with different users/device cameras.
+2) Observe variable FIST/OPEN/PINCH reliability.
+Fix:
+- Quick patch:
+  - Move thresholds to config constants with easy tuning.
+- Proper fix:
+  - Add calibration and adaptive thresholding from rolling baseline statistics.
+
+------------------------------------------------------------
+ISS-015
+Severity: P2
+Category: Tracking / State Stability
+Where: `src/tracking/gestureRecognizer.ts` pinch precedence (lines ~161-166)
+What:
+- PINCH is selected before FIST/OPEN whenever pinch score threshold is met.
+Why it matters:
+- Tight fists with thumb-index proximity can be misclassified as pinch.
+How to reproduce:
+1) Make tight fist with thumb over index.
+2) Observe occasional PINCH state while expecting FIST.
+Fix:
+- Quick patch:
+  - Require additional gating (e.g., minimum extended fingers) for pinch.
+- Proper fix:
+  - Multi-gesture arbitration model with confidence ranking and conflict resolution.
+
+------------------------------------------------------------
+ISS-016
+Severity: P2
+Category: Graphics / Numerical Robustness
+Where: `src/utils/mapping.ts` ray-plane intersection (lines ~22-24)
+What:
+- Near-zero denominator is replaced with EPSILON, which can produce huge projected coordinates.
+Why it matters:
+- Extreme outliers can inject abrupt sphere center jumps and unstable particle acceleration.
+How to reproduce:
+1) Move hand near frame extremes/occluded edges.
+2) Observe occasional sphere teleport spike.
+Fix:
+- Quick patch:
+  - Clamp max intersection distance and reject outlier frame if jump exceeds threshold.
+- Proper fix:
+  - Use robust projection + temporal outlier filter before state update.
+
+------------------------------------------------------------
+ISS-017
+Severity: P2
+Category: Graphics / Performance Spikes
+Where: `src/graphics/particleSystem.ts` `recruitParticles` (lines ~235-260)
+What:
+- Full `Array.sort` of all particles on each recruit transition is O(N log N) and can hitch.
+Why it matters:
+- Noticeable one-frame frame-time spikes when fist closes.
+How to reproduce:
+1) Toggle fist repeatedly.
+2) Profile frame time around transition.
+Fix:
+- Quick patch:
+  - Use partial-selection (quickselect) for top K nearest.
+- Proper fix:
+  - Use spatial hash/grid or GPU-based nearest subset selection.
+
+------------------------------------------------------------
+ISS-018
+Severity: P2
+Category: UX
+Where: `src/app/App.ts` `startCamera` (lines ~253-268), status text panel
+What:
+- No explicit "starting camera/model loading" state; button only disables.
+Why it matters:
+- User gets ambiguous feedback during slow model or permission flow.
+How to reproduce:
+1) Simulate slow network / CPU throttling.
+2) Click Start; wait with minimal feedback.
+Fix:
+- Quick patch:
+  - Add status text transitions ("Requesting permission...", "Loading hand model...").
+- Proper fix:
+  - Implement state-driven UI with deterministic statuses and timeout fallbacks.
+
+------------------------------------------------------------
+ISS-019
+Severity: P2
+Category: Privacy / Compliance
+Where: External calls in `handTracker.ts` and `style.css`; no privacy notice in UI/README
+What:
+- App uses camera and third-party requests but does not clearly disclose local processing and external network dependencies.
+Why it matters:
+- Privacy/legal concerns for production deployment.
+How to reproduce:
+1) Inspect UI and README.
+2) No explicit privacy statement about camera frame handling lifecycle.
+Fix:
+- Quick patch:
+  - Add in-app privacy note and README section.
+- Proper fix:
+  - Define privacy policy, retention model, and network dependency disclosure.
+
+------------------------------------------------------------
+ISS-020
+Severity: P2
+Category: Camera Lifecycle
+Where: `src/camera/cameraManager.ts` `stop()` (lines ~35-46)
+What:
+- `video.pause()` is not called explicitly before clearing stream.
+Why it matters:
+- Some browsers can keep video element in odd playback state after rapid restart.
+How to reproduce:
+1) Rapidly start/stop camera multiple times.
+2) Observe occasional delayed resume in Safari-like environments.
+Fix:
+- Quick patch:
+  - Call `video.pause()` before `srcObject = null`.
+- Proper fix:
+  - Reset element state (`pause`, clear source, `load`) and handle ready events explicitly.
+
+------------------------------------------------------------
+ISS-021
+Severity: P2
+Category: Rendering / Resizing
+Where: `src/styles/style.css` root sizing (`height: 100%`, lines ~19-35)
+What:
+- Uses classic 100% layout; does not use mobile dynamic viewport units (`dvh`).
+Why it matters:
+- iOS browser UI chrome changes can cause visual jump/crop.
+How to reproduce:
+1) Open on iOS Safari.
+2) Show/hide address bar.
+3) Observe layout shift.
+Fix:
+- Quick patch:
+  - Add `height: 100dvh` fallback strategy.
+- Proper fix:
+  - Use CSS env variables/safe-area and responsive viewport handling policy.
+
+------------------------------------------------------------
+ISS-022
+Severity: P2
+Category: Build / Deployment
+Where: `package.json` scripts and project config (no `vite.config.*`)
+What:
+- No deployment-oriented Vite configuration for chunking/base/CSP/integrity strategy.
+Why it matters:
+- Harder production rollout, especially on sub-path hosting or stricter security environments.
+How to reproduce:
+1) Deploy under non-root path/CSP restrictions.
+2) Need manual ad-hoc changes.
+Fix:
+- Quick patch:
+  - Add `vite.config.ts` with chunking and environment-based base path.
+- Proper fix:
+  - Production build profile with perf budgets + CSP compatibility.
+
+------------------------------------------------------------
+ISS-023
+Severity: P2
+Category: Tracking / Classification Quality
+Where: `src/tracking/gestureRecognizer.ts` (`computeMetrics`, lines ~173-226)
+What:
+- Implementation uses distance heuristics only; no angle/bone-orientation checks despite spec emphasis.
+Why it matters:
+- Lower robustness under hand rotation/foreshortening.
+How to reproduce:
+1) Rotate hand side-on while making fist/open.
+2) Observe reduced consistency.
+Fix:
+- Quick patch:
+  - Add MCP-PIP-TIP angle features for non-thumb fingers.
+- Proper fix:
+  - Hybrid classifier using geometry feature vector + temporal model.
+
+------------------------------------------------------------
+ISS-024
+Severity: P2
+Category: Tracking / Two-Hand Logic
+Where: `src/tracking/gestureRecognizer.ts` two-hand activation (lines ~74-75, ~131-143)
+What:
+- Two-hand state is based mostly on handedness score threshold; no palm-distance sanity or motion confidence.
+Why it matters:
+- Secondary hand near edge/noisy detection can toggle sphere scaling unexpectedly.
+How to reproduce:
+1) Keep one fist active.
+2) Briefly flash second hand at frame edge.
+3) Radius state toggles unexpectedly.
+Fix:
+- Quick patch:
+  - Add min visible landmark count and palm-distance continuity checks.
+- Proper fix:
+  - Multi-signal confidence (presence + stability + geometric validity) for `TWO_HAND_ACTIVE`.
+
+------------------------------------------------------------
+ISS-025
+Severity: P3
+Category: Types / Safety
+Where: `src/tracking/handTracker.ts` (`as Landmark3D[]` casts, lines ~138 and ~141)
+What:
+- Type assertions bypass structural validation of third-party data.
+Why it matters:
+- Runtime anomalies become silent logic corruption instead of explicit failure.
+How to reproduce:
+1) Inject malformed mock result in tests.
+2) Code proceeds without safeguards.
+Fix:
+- Quick patch:
+  - Validate array length and numeric fields before use.
+- Proper fix:
+  - Add runtime schema checks at integration boundary.
+
+------------------------------------------------------------
+ISS-026
+Severity: P3
+Category: Code Quality / Dead Code
+Where: `public/vite.svg` unused; dispose methods declared but not called in App lifecycle
+What:
+- Project contains unused asset and unreachable cleanup paths.
+Why it matters:
+- Code hygiene and maintainability degradation.
+How to reproduce:
+1) Search references to `vite.svg` and dispose methods.
+2) No runtime use path.
+Fix:
+- Quick patch:
+  - Remove unused asset and/or wire cleanup calls.
+- Proper fix:
+  - Add lint/dead-code checks in CI.
+
+------------------------------------------------------------
+ISS-027
+Severity: P3
+Category: Documentation
+Where: `README.md` controls and tuning sections (lines ~20-42)
+What:
+- README suggests Start/Stop control flow, but app auto-starts camera on load.
+- README links are absolute Windows paths, not portable for repo viewers.
+Why it matters:
+- Documentation mismatch causes onboarding confusion.
+How to reproduce:
+1) Follow README as new user.
+2) Observe camera prompts before clicking Start.
+Fix:
+- Quick patch:
+  - Update README to reflect actual behavior or remove auto-start.
+- Proper fix:
+  - Keep docs synchronized with code via release checklist.
+
+------------------------------------------------------------
+ISS-028
+Severity: P3
+Category: Architecture / Testability
+Where: `src/app/App.ts` (single large orchestrator, lines ~35-291)
+What:
+- UI, state, rendering, gesture decisions, and lifecycle are tightly coupled in one class.
+Why it matters:
+- Hard to test and reason about regressions; higher bug surface for future features.
+How to reproduce:
+1) Attempt unit test for camera + gesture + sphere transition behavior.
+2) Requires broad integration setup.
+Fix:
+- Quick patch:
+  - Extract state transition logic into pure module.
+- Proper fix:
+  - Introduce explicit finite-state machine + service layer separation.
+
+------------------------------------------------------------
+ISS-029
+Severity: P3
+Category: Tooling / Quality Gates
+Where: `package.json` scripts (lines ~6-9)
+What:
+- No ESLint, no unit tests, no perf regression checks.
+Why it matters:
+- Higher chance of silent regressions in gesture thresholds and lifecycle behavior.
+How to reproduce:
+1) Introduce subtle bug in state transitions.
+2) Build still passes without behavioral checks.
+Fix:
+- Quick patch:
+  - Add ESLint + basic unit tests for recognizer and state transitions.
+- Proper fix:
+  - CI with lint + tests + smoke E2E + perf budget checks.
+
+------------------------------------------------------------
+ISS-030
+Severity: P3
+Category: UX Diagnostics
+Where: `src/app/App.ts` FPS implementation (lines ~197-208)
+What:
+- FPS counter tracks only render FPS; no tracking FPS/inference latency metrics.
+Why it matters:
+- Hard to diagnose whether issue is rendering, tracking, or both.
+How to reproduce:
+1) Profile a slow device.
+2) UI shows FPS only, missing inference cadence visibility.
+Fix:
+- Quick patch:
+  - Show detection FPS (from tracker loop) alongside render FPS.
+- Proper fix:
+  - Add debug telemetry panel (render ms, tracking ms, dropped frames, hand confidence).
+
+============================================================
+4) README / SPEC MISMATCH CHECK
+============================================================
+
+Confirmed mismatches:
+- App auto-starts camera, but user flow in README implies manual start/stop.
+- README says configurable particle count up to 20k, but no runtime control exists; requires code edit.
+- Gesture robustness spec references richer geometry/angles; implementation currently uses distance heuristics only.
+
+============================================================
+5) NEXT WORK (ROADMAP)
+============================================================
+
+Short-term fixes (today)
+- [Tracking+Graphics] Fix coordinate mapping for object-fit crop and share transform utility.
+  - Modules: `src/utils/mapping.ts`, `src/tracking/handTracker.ts`, `src/styles/style.css`
+- [Reliability] Self-host MediaPipe assets and pin versions.
+  - Modules: `src/tracking/handTracker.ts`, project `public/` assets
+- [Lifecycle] Add `App.dispose()` and stop RAF/listeners/MediaPipe cleanly.
+  - Modules: `src/app/App.ts`, `src/tracking/handTracker.ts`, `src/graphics/*`
+- [UX/Security] Remove auto camera start; add explicit consent/start flow.
+  - Modules: `src/app/App.ts`, `src/styles/style.css`, `README.md`
+- [State] Prevent stale results after stop (`if (!running) return` in `handleResults`).
+  - Modules: `src/tracking/handTracker.ts`
+
+Medium-term improvements (this week)
+- [Gesture] Implement stable hand identity tracking and stronger state machine for FIST/OPEN/PINCH transitions.
+  - Modules: `src/tracking/handTracker.ts`, `src/tracking/gestureRecognizer.ts`, `src/types.ts`
+- [Performance] Reduce CPU particle cost and recruit spikes; add partial selection and profiling telemetry.
+  - Modules: `src/graphics/particleSystem.ts`, `src/app/App.ts`
+- [Lifecycle/Mobile] Add visibility/orientation/pagehide handling and pause/resume policies.
+  - Modules: `src/app/App.ts`, `src/camera/cameraManager.ts`
+- [Build] Add `vite.config.ts` with code splitting and perf budgets.
+  - Modules: root config + imports in `src/app/App.ts`
+
+Long-term upgrades (future)
+- [GPU] Move particle simulation to GPU (GPGPU/transform feedback) for stable 20k+.
+  - Modules: `src/graphics/particleSystem.ts`, `src/graphics/sceneManager.ts`
+- [Classifier] Upgrade gesture recognizer to feature-rich geometric model (angles + temporal model).
+  - Modules: `src/tracking/gestureRecognizer.ts`, `src/tracking/filters.ts`
+- [QA Platform] Add automated test suite:
+  - Unit: math/filters/gesture logic
+  - Integration: camera/tracker lifecycle
+  - E2E: interaction smoke tests
+  - Performance: frame-time budget checks
+  - Modules: `src/**`, CI config, test harness
+- [Security/Compliance] Add privacy policy text, CSP strategy, and fully local dependency mode.
+  - Modules: `README.md`, app UI layer, deployment config
+
+============================================================
+6) FINAL NOTE
+============================================================
+
+Current implementation is a strong prototype with compelling visuals, but not yet production-safe for diverse device/browser conditions. The highest priority is to stabilize mapping + asset loading + lifecycle cleanup before feature expansion.
+
+============================================================
+7) FIXED STATUS UPDATE (POST-IMPLEMENTATION)
+============================================================
+
+Status legend:
+- FIXED: implemented and verified in current codebase.
+- PARTIAL: improved, but original concern still exists in reduced form.
+- NOT FIXED: no material code change for this issue yet.
+
+ISS-001: FIXED
+- Implemented shared cover transform and used it in both world mapping and debug drawing.
+- Files: `src/utils/videoMapping.ts`, `src/utils/mapping.ts`, `src/tracking/handTracker.ts`, `src/app/App.ts`
+
+ISS-002: FIXED
+- MediaPipe assets self-hosted under `public/mediapipe/hands`, local `locateFile` path used.
+- Files: `public/mediapipe/hands/*`, `src/tracking/handTracker.ts`
+
+ISS-003: FIXED
+- Persistent stable hand IDs with nearest-palm matching and timeout.
+- Files: `src/tracking/handTracker.ts`
+
+ISS-004: PARTIAL
+- Lifecycle loops are now gated/paused, but full app-level dispose/HMR teardown is still not implemented.
+- Files: `src/app/App.ts`
+
+ISS-005: FIXED
+- Removed camera auto-start; explicit user click required.
+- Files: `src/app/App.ts`, `README.md`
+
+ISS-006: FIXED
+- Render RAF loop now stops when app is stopped/paused.
+- Files: `src/app/App.ts`
+
+ISS-007: PARTIAL
+- CPU cost reduced (idle path simplification, shader drift), but simulation is still CPU-driven.
+- Files: `src/graphics/particleSystem.ts`
+
+ISS-008: FIXED
+- Added sphere control FSM with hold and release gating (OPEN stable or LOST timeout).
+- Files: `src/app/App.ts`
+
+ISS-009: FIXED
+- Added running guard + session generation token to block stale in-flight updates.
+- Files: `src/tracking/handTracker.ts`
+
+ISS-010: FIXED
+- Added `visibilitychange` pause/resume behavior for tracking/render loops.
+- Files: `src/app/App.ts`
+
+ISS-011: PARTIAL
+- Build chunk reduced by lazy-loading MediaPipe (`hands-*.js` split), but main chunk still >500k warning.
+- Files: `src/tracking/handTracker.ts`
+
+ISS-012: FIXED
+- Tracker/model initialization errors now surfaced separately and actionably.
+- Files: `src/tracking/handTracker.ts`, `src/app/App.ts`
+
+ISS-013: PARTIAL
+- Stability improved via persistent IDs and FSM, but two-hand gating is still score-threshold based.
+- Files: `src/tracking/gestureRecognizer.ts`, `src/app/App.ts`
+
+ISS-014: PARTIAL
+- Threshold logic unchanged structurally; no adaptive calibration yet.
+- Files: `src/tracking/gestureRecognizer.ts`
+
+ISS-015: PARTIAL
+- Added world-point outlier clamp/smoothing; geometric edge conditions still can occur.
+- Files: `src/utils/mapping.ts`, `src/app/App.ts`
+
+ISS-016: FIXED
+- Debug overlay now uses the same mapping transform as world mapping.
+- Files: `src/tracking/handTracker.ts`, `src/utils/videoMapping.ts`
+
+ISS-017: FIXED
+- Full sort replaced with partial nearest selection (quickselect-style).
+- Files: `src/graphics/particleSystem.ts`
+
+ISS-018: PARTIAL
+- Added clearer start-state messaging, but no multi-stage loading progress UI yet.
+- Files: `src/app/App.ts`
+
+ISS-019: PARTIAL
+- Added privacy note and local assets, but no formal policy/CSP hardening yet.
+- Files: `README.md`, `src/app/App.ts`, `src/tracking/handTracker.ts`
+
+ISS-020: FIXED
+- `video.pause()` now called on camera stop.
+- Files: `src/camera/cameraManager.ts`
+
+ISS-021: PARTIAL
+- Runtime stability improved, but some external result casts remain in tracker.
+- Files: `src/tracking/handTracker.ts`
+
+ISS-022: PARTIAL
+- Removed unused `public/vite.svg`; lifecycle dispose paths still not fully wired.
+- Files: `public/vite.svg` (removed), `src/app/App.ts`
+
+ISS-023: FIXED
+- README behavior/path mismatches corrected; links no longer use local absolute paths.
+- Files: `README.md`
+
+ISS-024: PARTIAL
+- Some logic extraction added, but `App.ts` still remains a heavy orchestrator.
+- Files: `src/app/App.ts`
+
+ISS-025: FIXED
+- Added `100dvh` + safe-area insets.
+- Files: `src/styles/style.css`
+
+ISS-026: FIXED
+- Typed camera errors now distinguish unsupported API and related failure classes.
+- Files: `src/camera/cameraManager.ts`
+
+ISS-027: PARTIAL
+- Pinch precedence behavior remains; no arbitration redesign yet.
+- Files: `src/tracking/gestureRecognizer.ts`
+
+ISS-028: FIXED
+- Added ESLint config and unit test runner with gesture recognizer tests.
+- Files: `eslint.config.js`, `package.json`, `tests/gestureRecognizer.test.ts`
+
+ISS-029: NOT FIXED
+- WebGL context loss/restoration handlers are still not implemented.
+- Files: (pending) `src/graphics/sceneManager.ts`
+
+ISS-030: FIXED
+- Added runtime telemetry for render FPS + detection FPS + inference latency.
+- Files: `src/tracking/handTracker.ts`, `src/app/App.ts`
